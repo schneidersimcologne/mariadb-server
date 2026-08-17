@@ -2279,7 +2279,7 @@ public:
     m_key(key)
   { }
 
-  bool check_assignability(THD *thd, const List<Item> &select_list,
+  bool check_assignability(THD *thd, uint select_list_elements,
                            bool *assign_as_row) const override
   {
     const Spvar_definition &table_of= get_element_definition(thd);
@@ -2288,8 +2288,9 @@ public:
       is a ROW or a scalar data type.
     */
     return (*assign_as_row= table_of.row_field_definitions() != nullptr) ?
-           table_of.row_field_definitions()->elements != select_list.elements :
-           select_list.elements != 1;
+           table_of.row_field_definitions()->elements !=
+             select_list_elements :
+           select_list_elements != 1;
   }
 
   bool set(THD *thd, Item *item) override
@@ -2324,7 +2325,7 @@ public:
    :my_var_sp_assoc_array_element(varname, key, addr, s),
     m_field_name(field_name)
   { }
-  bool check_assignability(THD *thd, const List<Item> &select_list,
+  bool check_assignability(THD *thd, uint select_list_elements,
                            bool *assign_as_row) const override
   {
     const Spvar_definition &table_of= get_element_definition(thd);
@@ -2340,7 +2341,7 @@ public:
 
     // TABLE OF does not support nested ROWs yet
     DBUG_ASSERT(field_spv->row_field_definitions() == nullptr);
-    return select_list.elements != 1;
+    return select_list_elements != 1;
   }
   bool set(THD *thd, Item *item) override
   {

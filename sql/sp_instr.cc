@@ -26,6 +26,7 @@
 #include "sql_parse.h"    // check_table_access
 #include "sp_rcontext.h"  // class sp_rcontext
 #include "sql_prepare.h"  // reinit_stmt_before_use
+#include "sql_returning_into.h"   // class Returning_into
 #include "transaction.h"  // trans_commit_stmt, trans_rollback_stmt, ...
 
 /*
@@ -207,6 +208,8 @@ void sp_instr::print_cmd_and_array_element(String *str,
   @param thd        Current thread.
   @param instr      Instruction (we look for Item_splocal instances in
                     instr->free_list)
+  @param lex        LEX of the instruction (we look for the INTO clause
+                    in lex->m_sql_cmd)
   @param query_str  Original query string
 
   @return
@@ -217,7 +220,8 @@ void sp_instr::print_cmd_and_array_element(String *str,
 */
 
 static bool
-subst_spvars(THD *thd, sp_instr *instr, LEX_STRING *query_str)
+subst_spvars(THD *thd, sp_instr *instr, const LEX *lex,
+             LEX_STRING *query_str)
 {
   DBUG_ENTER("subst_spvars");
 
@@ -232,6 +236,21 @@ subst_spvars(THD *thd, sp_instr *instr, LEX_STRING *query_str)
     Rewritable_query_parameter *rqp= item->get_rewritable_query_parameter();
     if (rqp && rqp->pos_in_query)
       rewritables.append(rqp);
+  }
+  /* The INTO targets of the statement, which are not an Item */
+  if (Sql_cmd *cmd= lex->m_sql_cmd)
+  {
+    Returning_into *into= cmd->returning_into();
+    if (into && into->pos_in_query)
+    {
+      /*
+        The INTO targets are the last text of the statement, see the rule
+        opt_into_select_var_list_init.
+      */
+      DBUG_ASSERT((size_t) into->pos_in_query + into->len_in_query ==
+                  query_str->length);
+      rewritables.append(into);
+    }
   }
   if (!rewritables.elements())
     DBUG_RETURN(false);
@@ -1209,7 +1228,7 @@ sp_instr_stmt::execute(THD *thd, uint *nextp)
   thd->store_slow_query_state(&backup_state);
 
   if (!(res= alloc_query(thd, m_query.str, m_query.length)) &&
-      !(res=subst_spvars(thd, this, &m_query)))
+      !(res=subst_spvars(thd, this, m_lex_keeper.lex(), &m_query)))
   {
     /*
       (the order of query cache and subst_spvars calls is irrelevant because
