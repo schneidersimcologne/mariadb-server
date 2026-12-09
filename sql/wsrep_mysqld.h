@@ -210,6 +210,7 @@ extern void wsrep_stop_replication(THD *thd);
 extern bool wsrep_start_replication(const char *wsrep_cluster_address);
 extern void wsrep_shutdown();
 extern bool wsrep_check_mode (enum_wsrep_mode mask);
+extern bool wsrep_dml_privileges_pending(THD *thd);
 extern bool wsrep_check_mode_after_open_table (THD *thd, const handlerton *hton,
                                                TABLE_LIST *tables);
 extern bool wsrep_check_mode_before_cmd_execute (THD *thd);

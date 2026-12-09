@@ -1,0 +1,101 @@
+#
+# Privileges of replicated MyISAM DML are checked before TOI starts
+#
+# STEPS:
+# 1. User creates an INVOKER function reading mysql.user and uses it in a
+#    MyISAM insert with wsrep_mode=REPLICATE_MYISAM, it is refused
+# 2. Check node_2 has no rows and the cluster size is still 2
+# 3. User with table-level privileges inserts into the MyISAM table, it replicates
+# 4. User whose privilege comes from a default role inserts, it replicates
+# 5. A read_only node_2 still applies the statement
+# 6. Anonymous account and a column-privilege user are refused, nothing
+#    reaches node_2
+#
+
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+
+--connection node_1
+CREATE DATABASE d;
+CREATE TABLE d.sink (a INT) ENGINE=MyISAM;
+CREATE TABLE d.loot (user VARCHAR(80)) ENGINE=MyISAM;
+CREATE TABLE d.rtab (a INT) ENGINE=MyISAM;
+CREATE TABLE d.t1 (id INT, pw VARCHAR(20)) ENGINE=InnoDB;
+CREATE TABLE d.sink2 (id INT, pw VARCHAR(20)) ENGINE=MyISAM;
+CREATE USER u@localhost;
+GRANT CREATE ROUTINE, EXECUTE ON d.* TO u@localhost;
+GRANT ALL ON d.sink TO u@localhost;
+GRANT ALL ON d.loot TO u@localhost;
+CREATE ROLE r;
+GRANT INSERT ON d.rtab TO r;
+CREATE USER ru@localhost;
+GRANT r TO ru@localhost;
+SET DEFAULT ROLE r FOR ru@localhost;
+CREATE USER ''@localhost;
+GRANT ALL ON d.sink2 TO ''@localhost;
+GRANT SELECT (id) ON d.t1 TO ''@localhost;
+SET GLOBAL wsrep_mode= REPLICATE_MYISAM;
+
+--connection node_2
+--let $wait_condition= SELECT COUNT(*) = 1 FROM mysql.tables_priv WHERE User = 'u' AND Table_name = 'loot'
+--source include/wait_condition.inc
+
+--connect (con_u,127.0.0.1,u,,d,$NODE_MYPORT_1)
+--delimiter |
+CREATE FUNCTION f() RETURNS INT SQL SECURITY INVOKER
+BEGIN
+  INSERT INTO loot SELECT User FROM mysql.user;
+  RETURN 1;
+END|
+--delimiter ;
+--error ER_NOT_SUPPORTED_YET
+INSERT INTO sink SELECT f();
+
+--connection node_2
+SELECT COUNT(*) FROM d.loot;
+SHOW STATUS LIKE 'wsrep_cluster_size';
+
+--connection con_u
+INSERT INTO sink VALUES (1);
+
+--connection node_2
+SELECT COUNT(*) FROM d.sink;
+
+--connect (con_ru,127.0.0.1,ru,,d,$NODE_MYPORT_1)
+INSERT INTO rtab VALUES (1);
+
+--connection node_2
+--let $wait_condition= SELECT COUNT(*) = 1 FROM d.rtab
+--source include/wait_condition.inc
+SELECT COUNT(*) FROM d.rtab;
+SHOW STATUS LIKE 'wsrep_cluster_size';
+
+SET GLOBAL read_only= ON;
+--connection con_u
+INSERT INTO sink VALUES (2);
+
+--connection node_2
+--let $wait_condition= SELECT COUNT(*) = 2 FROM d.sink
+--source include/wait_condition.inc
+SELECT COUNT(*) FROM d.sink;
+SHOW STATUS LIKE 'wsrep_cluster_size';
+SET GLOBAL read_only= OFF;
+
+--connect (con_a,127.0.0.1,"",,d,$NODE_MYPORT_1)
+--error ER_NOT_SUPPORTED_YET
+INSERT INTO sink2 SELECT id, pw FROM t1;
+
+--connection node_2
+SELECT COUNT(*) FROM d.sink2;
+SHOW STATUS LIKE 'wsrep_cluster_size';
+
+--connection node_1
+SET GLOBAL wsrep_mode= DEFAULT;
+DROP USER u@localhost;
+DROP USER ru@localhost;
+DROP USER ''@localhost;
+DROP ROLE r;
+DROP DATABASE d;
+--disconnect con_u
+--disconnect con_ru
+--disconnect con_a

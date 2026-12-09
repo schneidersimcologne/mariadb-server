@@ -1469,6 +1469,37 @@ static void wsrep_push_warning(THD *thd,
   }
 }
 
+/*
+  Privileges not held at table level are checked per column after TOI has
+  started, and routine bodies only when run. Refuse such statements before TOI,
+  as the other nodes apply a replicated statement with all privileges.
+*/
+bool wsrep_dml_privileges_pending(THD *thd)
+{
+  LEX *lex= thd->lex;
+  for (TABLE_LIST *tl= lex->query_tables; tl; tl= tl->next_global)
+  {
+    if (tl->schema_table || tl->derived)
+      continue;
+    if ((tl->grant.orig_want_privilege & ~tl->grant.privilege) != NO_ACL)
+    {
+      my_error(ER_NOT_SUPPORTED_YET, MYF(0),
+               "privileges not held at table level in a statement replicated by Galera");
+      return true;
+    }
+  }
+  for (Sroutine_hash_entry *rt= lex->sroutines_list.first; rt; rt= rt->next)
+  {
+    if (rt->m_handler->type() == SP_TYPE_FUNCTION)
+    {
+      my_error(ER_NOT_SUPPORTED_YET, MYF(0),
+               "stored functions in a statement replicated by Galera");
+      return true;
+    }
+  }
+  return false;
+}
+
 bool wsrep_check_mode_after_open_table (THD *thd,
 	const handlerton *hton,
 	TABLE_LIST *tables)
@@ -1501,6 +1532,9 @@ bool wsrep_check_mode_after_open_table (THD *thd,
     involved in the list (provided all of them are MYISAM or Aria tables). */
     if (!is_stat_table(&tables->db, &tables->alias))
     {
+      if (wsrep_dml_privileges_pending(thd))
+        return false;
+
       if (tbl->s->primary_key == MAX_KEY &&
           wsrep_check_mode(WSREP_MODE_REQUIRED_PRIMARY_KEY))
       {

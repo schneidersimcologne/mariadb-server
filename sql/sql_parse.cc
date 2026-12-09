@@ -4759,6 +4759,11 @@ mysql_execute_command(THD *thd, bool is_called_from_prepared_stmt)
 
     if (wsrep && thd->wsrep_consistency_check == CONSISTENCY_CHECK_DECLARED)
     {
+      if (wsrep_dml_privileges_pending(thd))
+      {
+        res= 1;
+        break;
+      }
       thd->wsrep_consistency_check = CONSISTENCY_CHECK_RUNNING;
       wsrep_toi= true;
       WSREP_TO_ISOLATION_BEGIN(first_table->db.str, first_table->table_name.str, NULL);
@@ -4832,6 +4837,11 @@ mysql_execute_command(THD *thd, bool is_called_from_prepared_stmt)
             if ((db_type == DB_TYPE_MYISAM && wsrep_check_mode(WSREP_MODE_REPLICATE_MYISAM)) ||
                 (db_type == DB_TYPE_ARIA   && wsrep_check_mode(WSREP_MODE_REPLICATE_ARIA)))
             {
+              if (wsrep_dml_privileges_pending(thd))
+              {
+                res= 1;
+                break;
+              }
               WSREP_TO_ISOLATION_BEGIN(first_table->db.str, first_table->table_name.str, NULL);
             }
           }

@@ -1,0 +1,84 @@
+connection node_2;
+connection node_1;
+connection node_1;
+CREATE DATABASE d;
+CREATE TABLE d.sink (a INT) ENGINE=MyISAM;
+CREATE TABLE d.loot (user VARCHAR(80)) ENGINE=MyISAM;
+CREATE TABLE d.rtab (a INT) ENGINE=MyISAM;
+CREATE TABLE d.t1 (id INT, pw VARCHAR(20)) ENGINE=InnoDB;
+CREATE TABLE d.sink2 (id INT, pw VARCHAR(20)) ENGINE=MyISAM;
+CREATE USER u@localhost;
+GRANT CREATE ROUTINE, EXECUTE ON d.* TO u@localhost;
+GRANT ALL ON d.sink TO u@localhost;
+GRANT ALL ON d.loot TO u@localhost;
+CREATE ROLE r;
+GRANT INSERT ON d.rtab TO r;
+CREATE USER ru@localhost;
+GRANT r TO ru@localhost;
+SET DEFAULT ROLE r FOR ru@localhost;
+CREATE USER ''@localhost;
+GRANT ALL ON d.sink2 TO ''@localhost;
+GRANT SELECT (id) ON d.t1 TO ''@localhost;
+SET GLOBAL wsrep_mode= REPLICATE_MYISAM;
+connection node_2;
+connect  con_u,127.0.0.1,u,,d,$NODE_MYPORT_1;
+CREATE FUNCTION f() RETURNS INT SQL SECURITY INVOKER
+BEGIN
+INSERT INTO loot SELECT User FROM mysql.user;
+RETURN 1;
+END|
+INSERT INTO sink SELECT f();
+ERROR 42000: This version of MariaDB doesn't yet support 'stored functions in a statement replicated by Galera'
+connection node_2;
+SELECT COUNT(*) FROM d.loot;
+COUNT(*)
+0
+SHOW STATUS LIKE 'wsrep_cluster_size';
+Variable_name	Value
+wsrep_cluster_size	2
+connection con_u;
+INSERT INTO sink VALUES (1);
+connection node_2;
+SELECT COUNT(*) FROM d.sink;
+COUNT(*)
+1
+connect  con_ru,127.0.0.1,ru,,d,$NODE_MYPORT_1;
+INSERT INTO rtab VALUES (1);
+connection node_2;
+SELECT COUNT(*) FROM d.rtab;
+COUNT(*)
+1
+SHOW STATUS LIKE 'wsrep_cluster_size';
+Variable_name	Value
+wsrep_cluster_size	2
+SET GLOBAL read_only= ON;
+connection con_u;
+INSERT INTO sink VALUES (2);
+connection node_2;
+SELECT COUNT(*) FROM d.sink;
+COUNT(*)
+2
+SHOW STATUS LIKE 'wsrep_cluster_size';
+Variable_name	Value
+wsrep_cluster_size	2
+SET GLOBAL read_only= OFF;
+connect  con_a,127.0.0.1,"",,d,$NODE_MYPORT_1;
+INSERT INTO sink2 SELECT id, pw FROM t1;
+ERROR 42000: This version of MariaDB doesn't yet support 'privileges not held at table level in a statement replicated by Galera'
+connection node_2;
+SELECT COUNT(*) FROM d.sink2;
+COUNT(*)
+0
+SHOW STATUS LIKE 'wsrep_cluster_size';
+Variable_name	Value
+wsrep_cluster_size	2
+connection node_1;
+SET GLOBAL wsrep_mode= DEFAULT;
+DROP USER u@localhost;
+DROP USER ru@localhost;
+DROP USER ''@localhost;
+DROP ROLE r;
+DROP DATABASE d;
+disconnect con_u;
+disconnect con_ru;
+disconnect con_a;
