@@ -1,5 +1,6 @@
 --source include/not_embedded.inc
 --source include/have_sequence.inc
+--source include/have_partition.inc
 --echo #enable optimizer_record_context
 
 --disable_replay testfile Don't replay a replay test
@@ -435,5 +436,57 @@ set @opt_context_rpk= json_replace(@opt_context,
 select count(*) from t1 where a=3;
 set optimizer_replay_context='';
 drop table t1;
+--echo #
+--echo # MDEV-43295: replay of one table used twice with different partitions
+--echo #
+SET optimizer_replay_context= '';
+CREATE TABLE t1 (a INT NOT NULL, b INT, PRIMARY KEY (a)) ENGINE=MyISAM PARTITION BY RANGE (a) (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN MAXVALUE);
+INSERT INTO t1 VALUES (20, 1);
+SET optimizer_record_context= ON;
+SELECT * FROM t1 PARTITION (p1) x JOIN t1 PARTITION (p0) y ON x.b = y.b;
+SET optimizer_record_context= OFF;
+--disable_query_log
+eval SELECT context INTO DUMPFILE '$MYSQLTEST_VARDIR/tmp/ctx.sql' FROM information_schema.optimizer_context;
+--enable_query_log
+DROP TABLE t1;
+--disable_query_log
+--disable_result_log
+--disable_abort_on_error
+--source $MYSQLTEST_VARDIR/tmp/ctx.sql
+--enable_abort_on_error
+--enable_result_log
+--enable_query_log
+if ($mysql_errno == 2006)
+{
+  --die The server crashed when the context script ran the query in replay mode
+}
+--remove_file $MYSQLTEST_VARDIR/tmp/ctx.sql
+SET timestamp= DEFAULT;
+DROP TABLE t1;
+CREATE TABLE t1 (a INT NOT NULL, b INT, PRIMARY KEY (a)) PARTITION BY RANGE (a) (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN MAXVALUE);
+INSERT INTO t1 SELECT seq, seq MOD 7 FROM seq_1_to_3000;
+SET optimizer_record_context= ON;
+let $r= query_get_value(EXPLAIN SELECT * FROM t1 PARTITION (p0) x JOIN t1 PARTITION (p1) y ON x.b = y.b, rows, 1);
+SET optimizer_record_context= OFF;
+--disable_query_log
+eval SELECT context INTO DUMPFILE '$MYSQLTEST_VARDIR/tmp/ctx.sql' FROM information_schema.optimizer_context;
+--enable_query_log
+DROP TABLE t1;
+--disable_query_log
+--disable_result_log
+--source $MYSQLTEST_VARDIR/tmp/ctx.sql
+--enable_result_log
+--enable_query_log
+--remove_file $MYSQLTEST_VARDIR/tmp/ctx.sql
+SET optimizer_replay_context= 'opt_context';
+let $r2= query_get_value(EXPLAIN SELECT * FROM t1 PARTITION (p0) x JOIN t1 PARTITION (p1) y ON x.b = y.b, rows, 1);
+SET optimizer_replay_context= '';
+SET timestamp= DEFAULT;
+DROP TABLE t1;
+if ($r2 != $r)
+{
+  --die The replayed EXPLAIN gives $r2 rows for x, the recorded EXPLAIN $r rows
+}
+--echo # The replay gives the recorded plan
 
 --echo # End of 13.1 tests

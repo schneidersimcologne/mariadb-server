@@ -201,6 +201,7 @@ ST_FIELD_INFO optimizer_context_capture_info[]= {
 
 static void append_table_or_view_name(const TABLE_LIST *tbl, String *buf);
 static void append_base_table_name(const TABLE *table, String *buf);
+static void append_table_ctx_key(const TABLE *table, String *buf);
 
 static bool parse_range_cost_estimate(MEM_ROOT*, json_engine_t *je,
                                       String *err_buf, Cost_estimate *cost);
@@ -728,6 +729,7 @@ bool Optimizer_context_recorder::dump_sql_script(THD* thd, String &sql_script)
 
   Json_writer_array context_list(&ctx_writer, "tables");
   HASH table_name_hash;
+  HASH stats_key_hash;
   HASH used_storage_engines;
   HASH db_name_hash;
   List<TABLE_LIST> tables_list;
@@ -747,6 +749,9 @@ bool Optimizer_context_recorder::dump_sql_script(THD* thd, String &sql_script)
   }
 
   if (my_hash_init(key_memory_trace_ddl_info, &table_name_hash,
+                   system_charset_info, 16, 0, 0, get_hash_key, NULL,
+                   HASH_UNIQUE) ||
+      my_hash_init(key_memory_trace_ddl_info, &stats_key_hash,
                    system_charset_info, 16, 0, 0, get_hash_key, NULL,
                    HASH_UNIQUE) ||
       my_hash_init(key_memory_trace_ddl_info, &used_storage_engines,
@@ -775,7 +780,18 @@ bool Optimizer_context_recorder::dump_sql_script(THD* thd, String &sql_script)
     */
     if (my_hash_search(&table_name_hash, (uchar *) full_tbl_name.c_ptr_safe(),
                        full_tbl_name.length()))
-      continue;
+    {
+      /*
+        The DDL is already dumped, but this instance may need its own stats
+        (e.g. it uses different partitions). Views, sequences and tables of
+        discovering engines have no stats.
+      */
+      if (tbl->is_view() || tbl->table->s->sequence ||
+          (tbl->table->s->db_type() &&
+           tbl->table->s->db_type()->discover_table))
+        continue;
+      goto dump_stats;
+    }
 
     if (!(tbl_name_key= (LEX_CSTRING *) thd->alloc(sizeof(LEX_CSTRING))) ||
         !(tbl_name_key->str= strdup_root(thd->mem_root, &full_tbl_name)))
@@ -871,16 +887,37 @@ bool Optimizer_context_recorder::dump_sql_script(THD* thd, String &sql_script)
       continue;
     }
 
-    /* No, it's a base table */
+  dump_stats:
+    /* Dump the stats of this table instance once per stats key. */
+    StringBuffer<256> stats_key;
+    append_table_ctx_key(tbl->table, &stats_key);
+    if (my_hash_search(&stats_key_hash, (uchar *) stats_key.c_ptr_safe(),
+                       stats_key.length()))
+      continue;
+
+    LEX_CSTRING *stats_key_entry;
+    if (!(stats_key_entry= (LEX_CSTRING *) thd->alloc(sizeof(LEX_CSTRING))) ||
+        !(stats_key_entry->str= strdup_root(thd->mem_root, &stats_key)))
+    {
+      res= true;
+      break;
+    }
+    stats_key_entry->length= stats_key.length();
+    if (my_hash_insert(&stats_key_hash, (uchar *) stats_key_entry))
+    {
+      res= true; // OOM
+      break;
+    }
+
     Json_writer_object ctx_wrapper(&ctx_writer);
 
     /* Write basic table statistics */
-    dump_table_stats(tbl, (uchar *) tbl_name_key->str, tbl_name_key->length,
-                     ctx_wrapper, &ctx_writer);
+    dump_table_stats(tbl, (uchar *) stats_key_entry->str,
+                     stats_key_entry->length, ctx_wrapper, &ctx_writer);
 
     /* Find the table in the captured context */
     table_context_for_store *table_context=
-        search((uchar *) tbl_name_key->str, tbl_name_key->length);
+        search((uchar *) stats_key_entry->str, stats_key_entry->length);
 
     if (table_context)
     {
@@ -973,6 +1010,7 @@ bool Optimizer_context_recorder::dump_sql_script(THD* thd, String &sql_script)
 
 end:
   my_hash_free(&table_name_hash);
+  my_hash_free(&stats_key_hash);
   my_hash_free(&used_storage_engines);
   my_hash_free(&db_name_hash);
   return res;
@@ -989,7 +1027,7 @@ table_context_for_store *
 Optimizer_context_recorder::get_table_context(const TABLE *table)
 {
   StringBuffer<128> tbl_name;
-  append_base_table_name(table, &tbl_name);
+  append_table_ctx_key(table, &tbl_name);
   table_context_for_store *table_ctx=
       search((uchar *) tbl_name.c_ptr_safe(), tbl_name.length());
 
@@ -1237,6 +1275,36 @@ static void append_base_table_name(const TABLE *table, String *buf)
   buf->append(table->s->db.str, table->s->db.length);
   buf->append(STRING_WITH_LEN("."));
   buf->append(table->s->table_name.str, table->s->table_name.length);
+}
+
+/*
+  Build the key under which the statistics of a table instance are recorded
+  and looked up: "db.table", followed by " PARTITION (p0,p1)" if the query
+  selects partitions explicitly.
+  The statistics (row count, index reads, ...) depend on the selected
+  partitions, so one table used twice with different partitions needs two
+  entries.
+*/
+static void append_table_ctx_key(const TABLE *table, String *buf)
+{
+  append_base_table_name(table, buf);
+#ifdef WITH_PARTITION_STORAGE_ENGINE
+  const TABLE_LIST *tl= table->pos_in_table_list;
+  if (tl && tl->partition_names && !tl->partition_names->is_empty())
+  {
+    buf->append(STRING_WITH_LEN(" PARTITION ("));
+    List_iterator_fast<String> it(*tl->partition_names);
+    bool first= true;
+    while (String *name= it++)
+    {
+      if (!first)
+        buf->append(',');
+      first= false;
+      buf->append(*name);
+    }
+    buf->append(')');
+  }
+#endif
 }
 
 /*
@@ -1758,7 +1826,7 @@ bool Optimizer_context_replay::infuse_ha_scan_time(const TABLE *tbl,
     return true;
 
   StringBuffer<128> tbl_name;
-  append_base_table_name(tbl, &tbl_name);
+  append_table_ctx_key(tbl, &tbl_name);
 
   if (table_context_for_replay *tbl_ctx=
           find_table_context(tbl_name.c_ptr_safe()))
@@ -1861,7 +1929,7 @@ bool Optimizer_context_replay::infuse_multi_range_read_info_const(
     }
 
     StringBuffer<128> tbl_name;
-    append_base_table_name(table, &tbl_name);
+    append_table_ctx_key(table, &tbl_name);
     push_warning_printf(
         thd, Sql_condition::WARN_LEVEL_WARN,
         ER_JSON_OPTIMIZER_REPLAY_RANGES_MATCH_FAILED,
@@ -1890,7 +1958,7 @@ bool Optimizer_context_replay::infuse_cost_for_index_read(const TABLE *tbl,
     return true;
 
   StringBuffer<128> tbl_name;
-  append_base_table_name(tbl, &tbl_name);
+  append_table_ctx_key(tbl, &tbl_name);
   KEY *keyinfo= tbl->key_info + keynr;
   const char *idx_name= keyinfo->name.str;
 
@@ -2005,7 +2073,7 @@ bool Optimizer_context_replay::infuse_records_in_range(
   StringBuffer<128> tbl_name;
   print_key_value(&min_key, key_part, min_range->key, min_range->length);
   print_key_value(&max_key, key_part, max_range->key, max_range->length);
-  append_base_table_name(tbl, &tbl_name);
+  append_table_ctx_key(tbl, &tbl_name);
 
   if (table_context_for_replay *tbl_ctx=
           find_table_context(tbl_name.c_ptr_safe()))
@@ -2269,7 +2337,7 @@ bool Optimizer_context_replay::infuse_table_rows(TABLE *tbl)
     return true;
 
   StringBuffer<128> tbl_name;
-  append_base_table_name(tbl, &tbl_name);
+  append_table_ctx_key(tbl, &tbl_name);
 
   if (table_context_for_replay *tbl_ctx=
           find_table_context(tbl_name.c_ptr_safe()))
@@ -2303,7 +2371,7 @@ Optimizer_context_replay::get_index_rec_per_key_list(const TABLE *tbl,
     return NULL;
 
   StringBuffer<128> tbl_name;
-  append_base_table_name(tbl, &tbl_name);
+  append_table_ctx_key(tbl, &tbl_name);
 
   if (table_context_for_replay *tbl_ctx=
           find_table_context(tbl_name.c_ptr_safe()))
@@ -2344,7 +2412,7 @@ void Optimizer_context_replay::store_range_contexts(
     return;
 
   StringBuffer<128> tbl_name;
-  append_base_table_name(tbl, &tbl_name);
+  append_table_ctx_key(tbl, &tbl_name);
 
   if (table_context_for_replay *tbl_ctx=
           find_table_context(tbl_name.c_ptr_safe()))

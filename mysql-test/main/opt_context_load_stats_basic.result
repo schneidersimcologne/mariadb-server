@@ -658,4 +658,27 @@ Warnings:
 Warning	4269	Failed to parse saved optimizer context: rec_per_key value is out of range at offset 232.
 set optimizer_replay_context='';
 drop table t1;
+#
+# MDEV-43295: replay of one table used twice with different partitions
+#
+SET optimizer_replay_context= '';
+CREATE TABLE t1 (a INT NOT NULL, b INT, PRIMARY KEY (a)) ENGINE=MyISAM PARTITION BY RANGE (a) (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN MAXVALUE);
+INSERT INTO t1 VALUES (20, 1);
+SET optimizer_record_context= ON;
+SELECT * FROM t1 PARTITION (p1) x JOIN t1 PARTITION (p0) y ON x.b = y.b;
+a	b	a	b
+SET optimizer_record_context= OFF;
+DROP TABLE t1;
+SET timestamp= DEFAULT;
+DROP TABLE t1;
+CREATE TABLE t1 (a INT NOT NULL, b INT, PRIMARY KEY (a)) PARTITION BY RANGE (a) (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN MAXVALUE);
+INSERT INTO t1 SELECT seq, seq MOD 7 FROM seq_1_to_3000;
+SET optimizer_record_context= ON;
+SET optimizer_record_context= OFF;
+DROP TABLE t1;
+SET optimizer_replay_context= 'opt_context';
+SET optimizer_replay_context= '';
+SET timestamp= DEFAULT;
+DROP TABLE t1;
+# The replay gives the recorded plan
 # End of 13.1 tests
